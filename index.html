@@ -1,0 +1,166 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>AI 척추측만증 스크리닝 (후면 카메라)</title>
+    <!-- MediaPipe 및 카메라 유틸리티 라이브러리 로드 -->
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/pose/pose.js" crossorigin="anonymous"></script>
+    <style>
+        body { text-align: center; font-family: sans-serif; background: #f0f2f5; margin: 0; padding: 20px; }
+        .container { position: relative; display: inline-block; width: 100%; max-width: 640px; }
+        /* ✨ 후面 카메라는 거울모드(scaleX)가 필요 없으므로 일반 화면 스타일을 적용합니다. */
+        video, canvas { width: 100%; border-radius: 8px; }
+        canvas { position: absolute; top: 0; left: 0; }
+        button { padding: 12px 24px; font-size: 16px; font-weight: bold; border: none; background: #28a745; color: white; border-radius: 25px; cursor: pointer; margin-top: 15px; }
+    </style>
+</head>
+<body>
+    <h1>🏥 AI 척추측만증 스크리닝</h1>
+    <p>피검사자의 몸을 주황색 가이드라인 영역에 맞추면 자동으로 측정이 시작됩니다.</p>
+    
+    <div class="container">
+        <video id="webcam" autoplay playsinline></video>
+        <canvas id="output_canvas"></canvas>
+    </div>
+    <br>
+    <button id="downloadBtn" style="display:none;">📥 분석된 영상 스마트폰에 저장하기</button>
+
+    <script>
+        const videoElement = document.getElementById('webcam');
+        const canvasElement = document.getElementById('output_canvas');
+        const canvasCtx = canvasElement.getContext('2d');
+        const downloadBtn = document.getElementById('downloadBtn');
+
+        let mediaRecorder;
+        let recordedChunks = [];
+        let isRecording = false;
+
+        // 기울기 각도 계산 함수
+        function calculateSlopeAngle(p1, p2, w, h) {
+            let dx = (p2.x - p1.x) * w;
+            let dy = (p2.y - p1.y) * h;
+            let rad = Math.atan2(dy, dx);
+            let deg = rad * (180 / Math.PI);
+            return Math.abs(deg);
+        }
+
+        // 뼈대 탐지 결과가 나올 때마다 실행되는 루프 함수
+        function onResults(results) {
+            let w = canvasElement.width = videoElement.videoWidth;
+            let h = canvasElement.height = videoElement.videoHeight;
+            
+            canvasCtx.clearRect(0, 0, w, h);
+            
+            // 1. 카메라 영상 그리기
+            canvasCtx.drawImage(results.image, 0, 0, w, h);
+
+            let centerX = w / 2;
+            let centerY = h / 2;
+            let radiusX = w * 0.25;
+            let radiusY = h * 0.4;
+            let guideColor = "orange";
+            let statusText = "가이드라인에 몸을 맞춰주세요";
+
+            if (results.poseLandmarks) {
+                let landmarks = results.poseLandmarks;
+                let leftShoulder = landmarks[11];
+                let rightShoulder = landmarks[12];
+                let leftHip = landmarks[23];
+                let rightHip = landmarks[24];
+
+                // 정면/배면 여부 판단 (Z값 차이)
+                let shoulderRotation = Math.abs(leftShoulder.z - rightShoulder.z);
+                let isFacingFront = shoulderRotation < 0.08;
+
+                // 가이드라인 중심에 들어왔는지 판단
+                let shoulderCenterX = ((leftShoulder.x + rightShoulder.x) / 2) * w;
+                let shoulderCenterY = ((leftShoulder.y + rightShoulder.y) / 2) * h;
+                let isInsideGuide = (Math.pow(shoulderCenterX - centerX, 2) / Math.pow(radiusX, 2) + Math.pow(shoulderCenterY - centerY, 2) / Math.pow(radiusY, 2)) <= 1.0;
+
+                if (isInsideGuide && isFacingFront) {
+                    guideColor = "green";
+                    statusText = "측정 및 녹화 중...";
+
+                    // 스마트폰 영상 녹화 시작 기능 연동
+                    if (!isRecording) {
+                        startRecording();
+                    }
+
+                    // 각도 계산 및 드로잉
+                    let shoulderTilt = calculateSlopeAngle(leftShoulder, rightShoulder, w, h);
+                    let estimatedCobb = shoulderTilt * 3.2; // 임의 매핑 계수
+
+                    // 화면에 결과 텍스트 및 라인 그리기 (글자 왜곡 없음)
+                    canvasCtx.strokeStyle = "yellow";
+                    canvasCtx.lineWidth = 3;
+                    canvasCtx.beginPath();
+                    canvasCtx.moveTo(rightShoulder.x * w, rightShoulder.y * h);
+                    canvasCtx.lineTo(leftShoulder.x * w, leftShoulder.y * h);
+                    canvasCtx.stroke();
+
+                    canvasCtx.fillStyle = "yellow";
+                    canvasCtx.font = "bold 20px Arial";
+                    canvasCtx.fillText(`Est. Cobb Angle: ${estimatedCobb.toFixed(1)} deg`, 30, 90);
+                } else if (!isFacingFront) {
+                    guideColor = "red";
+                    statusText = "경고: 카메라를 바르게 바라보게 하세요";
+                }
+            }
+
+            // 가이드라인 타원 그리기
+            canvasCtx.strokeStyle = guideColor;
+            canvasCtx.lineWidth = 3;
+            canvasCtx.beginPath();
+            canvasCtx.ellipse(centerX, centerY, radiusX, radiusY, 0, 0, 2 * Math.PI);
+            canvasCtx.stroke();
+
+            // 안내 문구 출력 (거울모드 제거 버전이므로 원래대로 정상 출력)
+            canvasCtx.fillStyle = guideColor;
+            canvasCtx.font = "20px Arial";
+            canvasCtx.fillText(statusText, 30, 40);
+        }
+
+        // 스마트폰 앨범 저장용 캔버스 녹화 시작 함수
+        function startRecording() {
+            isRecording = true;
+            recordedChunks = [];
+            const stream = canvasElement.captureStream(30); // 30fps 녹화
+            mediaRecorder = new MediaRecorder(stream, { mimeType: 'video/webm;codecs=vp9' });
+            
+            mediaRecorder.ondataavailable = (e) => {
+                if (e.data.size > 0) recordedChunks.push(e.data);
+            };
+
+            mediaRecorder.onstop = () => {
+                const blob = new Blob(recordedChunks, { type: 'video/webm' });
+                const url = URL.createObjectURL(blob);
+                downloadBtn.style.display = 'inline-block';
+                downloadBtn.onclick = () => {
+                    const a = document.createElement('a');
+                    a.href = url;
+                    a.download = 'scoliosis_rear_result.webm';
+                    a.click();
+                };
+            };
+            mediaRecorder.start();
+            // 10초 후 자동으로 녹화 종료하도록 세팅
+            setTimeout(() => { if(mediaRecorder.state !== "inactive") mediaRecorder.stop(); }, 10000);
+        }
+
+        // MediaPipe Pose 설정 및 카메라 가동
+        const pose = new Pose({ locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/pose/${file}` });
+        pose.setOptions({ modelComplexity: 1, smoothLandmarks: true, minDetectionConfidence: 0.5, minTrackingConfidence: 0.5 });
+        pose.onResults(onResults);
+
+        // 🎥 카메라 연동 컴포넌트 설정
+        const camera = new Camera(videoElement, {
+            onFrame: async () => { await pose.send({ image: videoElement }); },
+            width: 640, height: 480,
+            facingMode: 'environment' // ✨ 후면 카메라(메인 렌즈) 강제 지정 옵션
+        });
+        camera.start();
+    </script>
+</body>
+</html>
